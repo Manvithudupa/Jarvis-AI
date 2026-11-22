@@ -14,8 +14,10 @@ from ai.mock_client import MockAIClient
 from app.models import (
     ChatArgs,
     CreateGmailDraftArgs,
+    DeleteGmailDraftArgs,
     Intent,
     IntentValidationError,
+    ListGmailDraftsArgs,
     OpenWebsiteArgs,
     SearchBrowserArgs,
     SendGmailDraftArgs,
@@ -78,6 +80,50 @@ def test_parses_the_send_draft_intent() -> None:
 
     assert call.intent is Intent.SEND_GMAIL_DRAFT
     assert isinstance(call.arguments, SendGmailDraftArgs)
+
+
+def test_parses_numbered_send_draft_intent() -> None:
+    call = parse_ai_response(
+        _payload("send_gmail_draft", {"draft_index": 2})
+    )
+
+    assert call.intent is Intent.SEND_GMAIL_DRAFT
+    assert call.arguments.draft_index == 2
+
+
+def test_parses_the_delete_draft_intent() -> None:
+    call = parse_ai_response(
+        _payload("delete_gmail_draft", {"draft_index": 2})
+    )
+
+    assert call.intent is Intent.DELETE_GMAIL_DRAFT
+    assert isinstance(call.arguments, DeleteGmailDraftArgs)
+    assert call.arguments.draft_index == 2
+
+
+def test_parses_the_list_drafts_intent() -> None:
+    call = parse_ai_response(
+        _payload("list_gmail_drafts", {"limit": 4})
+    )
+
+    assert call.intent is Intent.LIST_GMAIL_DRAFTS
+    assert isinstance(call.arguments, ListGmailDraftsArgs)
+    assert call.arguments.limit == 4
+
+
+@pytest.mark.parametrize(
+    "intent", ("send_gmail_draft", "delete_gmail_draft")
+)
+def test_rejects_two_draft_selectors(intent: str) -> None:
+    with pytest.raises(IntentValidationError) as caught:
+        parse_ai_response(
+            _payload(
+                intent,
+                {"draft_id": "draft-1", "draft_index": 2},
+            )
+        )
+
+    assert caught.value.code == "invalid_arguments"
 
 
 def test_accepts_empty_arguments_for_screenshot() -> None:
@@ -247,6 +293,55 @@ def test_local_rule_sends_the_session_draft() -> None:
 
     assert call.intent is Intent.SEND_GMAIL_DRAFT
     assert isinstance(call.arguments, SendGmailDraftArgs)
+    assert call.arguments.draft_id is None
+    assert call.arguments.draft_index is None
+
+
+def test_local_rule_lists_existing_gmail_drafts() -> None:
+    for command in (
+        "list my drafts",
+        "show my Gmail drafts",
+        "what drafts do I have",
+    ):
+        call = _route(command)
+        assert call.intent is Intent.LIST_GMAIL_DRAFTS
+        assert isinstance(call.arguments, ListGmailDraftsArgs)
+
+
+def test_local_rule_selects_a_numbered_draft() -> None:
+    for command, index in (
+        ("send draft 2", 2),
+        ("send my second draft", 2),
+        ("send the 2nd draft", 2),
+    ):
+        call = _route(command)
+        assert call.intent is Intent.SEND_GMAIL_DRAFT
+        assert call.arguments.draft_index == index
+
+
+def test_local_rule_deletes_a_numbered_draft() -> None:
+    for command, index in (
+        ("delete draft 2", 2),
+        ("remove my second draft", 2),
+        ("delete the 2nd draft", 2),
+    ):
+        call = _route(command)
+        assert call.intent is Intent.DELETE_GMAIL_DRAFT
+        assert isinstance(call.arguments, DeleteGmailDraftArgs)
+        assert call.arguments.draft_index == index
+
+
+def test_local_rule_deletes_the_session_draft() -> None:
+    for command in (
+        "delete the draft",
+        "delete the drafted email",
+        "remove my latest draft",
+    ):
+        call = _route(command)
+        assert call.intent is Intent.DELETE_GMAIL_DRAFT
+        assert isinstance(call.arguments, DeleteGmailDraftArgs)
+        assert call.arguments.draft_id is None
+        assert call.arguments.draft_index is None
 
 
 def test_explicit_send_draft_command_skips_the_ai() -> None:
@@ -257,6 +352,16 @@ def test_explicit_send_draft_command_skips_the_ai() -> None:
     call = Router(ExplodingAI()).route("send it")
 
     assert call.intent is Intent.SEND_GMAIL_DRAFT
+
+
+def test_explicit_delete_draft_command_skips_the_ai() -> None:
+    class ExplodingAI:
+        def interpret(self, *args, **kwargs):
+            raise AssertionError("the AI should not be called for this command")
+
+    call = Router(ExplodingAI()).route("delete my latest draft")
+
+    assert call.intent is Intent.DELETE_GMAIL_DRAFT
 
 
 def test_local_rule_does_not_send_to_a_new_recipient() -> None:

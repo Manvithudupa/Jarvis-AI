@@ -9,6 +9,8 @@ import pytest
 
 from app.models import (
     CreateGmailDraftArgs,
+    DeleteGmailDraftArgs,
+    ListGmailDraftsArgs,
     ListUnreadEmailsArgs,
     ReadEmailArgs,
     SendGmailDraftArgs,
@@ -28,6 +30,8 @@ from tools.gmail import (
     InvalidRecipient,
     build_draft_mime,
     create_gmail_draft,
+    delete_gmail_draft,
+    list_gmail_drafts,
     list_unread_emails,
     read_email,
     send_gmail_draft,
@@ -116,14 +120,61 @@ class _FakeDrafts:
     def __init__(self):
         self.created = []
         self.sent = []
+        self.deleted = []
+        self.list_kwargs = None
+        self.get_kwargs = []
+        self.order = ("draft-2", "draft-1")
+        self.raw_by_id = {
+            "draft-2": build_draft_mime(
+                "Alex <alex@example.com>",
+                "Newest draft",
+                "Newest body.",
+            ),
+            "draft-1": build_draft_mime(
+                "Sam <sam@example.com>",
+                "Older draft",
+                "Older body.",
+            ),
+        }
+
+    def list(self, **kwargs):
+        self.list_kwargs = kwargs
+        limit = kwargs.get("maxResults", len(self.order))
+        return _Exec(
+            {
+                "drafts": [
+                    {"id": draft_id}
+                    for draft_id in self.order[:limit]
+                ]
+            }
+        )
+
+    def get(self, **kwargs):
+        self.get_kwargs.append(kwargs)
+        draft_id = kwargs["id"]
+        return _Exec(
+            {
+                "id": draft_id,
+                "message": {
+                    "id": f"message-{draft_id}",
+                    "raw": self.raw_by_id[draft_id],
+                    "snippet": "fallback snippet",
+                },
+            }
+        )
 
     def create(self, **kwargs):
         self.created.append(kwargs)
+        self.raw_by_id["draft-1"] = kwargs["body"]["message"]["raw"]
         return _Exec({"id": "draft-1"})
 
     def send(self, **kwargs):
         self.sent.append(kwargs)
         return _Exec({"id": "m1"})
+
+    def delete(self, **kwargs):
+        self.deleted.append(kwargs)
+        return _Exec({})
 
 
 class _FakeUsers:
@@ -290,12 +341,74 @@ def test_send_last_draft_uses_the_existing_draft_once(tmp_path) -> None:
         service.send_last_draft()
 
 
+def test_list_drafts_reads_existing_gmail_drafts(tmp_path) -> None:
+    service, api = _service(tmp_path, _raw_email())
+
+    drafts = service.list_drafts(limit=2)
+
+    assert [draft.draft_id for draft in drafts] == ["draft-2", "draft-1"]
+    assert drafts[0].to == "Alex <alex@example.com>"
+    assert drafts[0].subject == "Newest draft"
+    assert drafts[0].body == "Newest body."
+    assert api.drafts.list_kwargs == {"userId": "me", "maxResults": 2}
+    assert api.drafts.get_kwargs[0]["format"] == "raw"
+
+
+def test_resolve_draft_by_index_without_a_session(tmp_path) -> None:
+    service, _ = _service(tmp_path, _raw_email())
+
+    draft = service.resolve_draft(draft_index=2)
+
+    assert draft.draft_id == "draft-1"
+    assert draft.subject == "Older draft"
+
+
+def test_resolve_draft_defaults_to_the_newest_existing(tmp_path) -> None:
+    service, _ = _service(tmp_path, _raw_email())
+
+    draft = service.resolve_draft()
+
+    assert draft.draft_id == "draft-2"
+    assert draft.subject == "Newest draft"
+
+
+def test_send_draft_by_id_does_not_require_a_session(tmp_path) -> None:
+    service, api = _service(tmp_path, _raw_email())
+
+    draft = service.send_draft("draft-2")
+
+    assert draft.draft_id == "draft-2"
+    assert api.drafts.sent == [
+        {"userId": "me", "body": {"id": "draft-2"}}
+    ]
+    assert service.last_draft is None
+
+
+def test_delete_draft_uses_the_api_and_clears_the_session(tmp_path) -> None:
+    service, api = _service(tmp_path, _raw_email())
+    service.create_draft(
+        "Alex <alex@example.com>",
+        "Meeting",
+        "I will join at 4 PM.",
+    )
+
+    draft = service.delete_draft("draft-1")
+
+    assert draft.draft_id == "draft-1"
+    assert api.drafts.deleted == [
+        {"userId": "me", "id": "draft-1"}
+    ]
+    assert service.last_draft is None
+
+
 # --- Tool handlers -----------------------------------------------------
 
 
 class FakeGmailTools:
     def __init__(self) -> None:
         self.draft_arguments = None
+        self.sent_draft_id = None
+        self.deleted_draft_id = None
 
     def list_summaries(self, *, limit, unread_only):
         return (
@@ -316,13 +429,41 @@ class FakeGmailTools:
             body="A short private body.",
         )
 
+    def list_drafts(self, *, limit):
+        return (
+            GmailDraft(
+                draft_id="draft-2",
+                to="alex@example.com",
+                subject="Hello",
+                body="Body.",
+            ),
+        )
+
     def create_draft(self, to, subject, body):
         self.draft_arguments = (to, subject, body)
         return "draft-2"
 
-    def send_last_draft(self):
+    def resolve_draft(self, *, draft_id=None, draft_index=None):
         return GmailDraft(
             draft_id="draft-2",
+            to="alex@example.com",
+            subject="Hello",
+            body="Body.",
+        )
+
+    def send_draft(self, draft_id):
+        self.sent_draft_id = draft_id
+        return GmailDraft(
+            draft_id=draft_id,
+            to="alex@example.com",
+            subject="Hello",
+            body="Body.",
+        )
+
+    def delete_draft(self, draft_id):
+        self.deleted_draft_id = draft_id
+        return GmailDraft(
+            draft_id=draft_id,
             to="alex@example.com",
             subject="Hello",
             body="Body.",
@@ -385,18 +526,74 @@ def test_draft_tool_returns_success_message(tmp_path) -> None:
     assert result.history_text == "Created a Gmail draft."
 
 
-def test_send_tool_reports_the_confirmed_draft_recipient(tmp_path) -> None:
+def test_list_draft_tool_formats_a_numbered_summary(tmp_path) -> None:
     context = _tool_context(tmp_path, FakeGmailTools())
+
+    result = list_gmail_drafts(ListGmailDraftsArgs(limit=3), context)
+
+    assert result.ok is True
+    assert "1. Hello - alex@example.com" in result.message
+    assert result.history_text == "Listed Gmail drafts."
+    assert result.data["count"] == 1
+    assert "body" not in result.data["drafts"][0]
+
+
+def test_send_tool_reports_the_confirmed_draft_recipient(tmp_path) -> None:
+    fake = FakeGmailTools()
+    context = _tool_context(tmp_path, fake)
 
     result = send_gmail_draft(SendGmailDraftArgs(), context)
 
     assert result.ok is True
+    assert fake.sent_draft_id == "draft-2"
     assert result.message == "Email sent to alex@example.com."
     assert result.history_text == "Sent the Gmail draft."
     assert result.data == {
         "to": "alex@example.com",
         "subject": "Hello",
     }
+
+
+def test_send_tool_uses_a_frozen_existing_draft_id(tmp_path) -> None:
+    fake = FakeGmailTools()
+    context = _tool_context(tmp_path, fake)
+
+    result = send_gmail_draft(
+        SendGmailDraftArgs(draft_id="draft-7"), context
+    )
+
+    assert result.ok is True
+    assert fake.sent_draft_id == "draft-7"
+
+
+def test_delete_tool_uses_a_frozen_existing_draft_id(tmp_path) -> None:
+    fake = FakeGmailTools()
+    context = _tool_context(tmp_path, fake)
+
+    result = delete_gmail_draft(
+        DeleteGmailDraftArgs(draft_id="draft-7"), context
+    )
+
+    assert result.ok is True
+    assert fake.deleted_draft_id == "draft-7"
+    assert result.message == "Deleted the Gmail draft to alex@example.com."
+    assert result.history_text == "Deleted the Gmail draft."
+    assert result.data == {
+        "to": "alex@example.com",
+        "subject": "Hello",
+    }
+
+
+def test_delete_tool_can_resolve_a_numbered_draft(tmp_path) -> None:
+    fake = FakeGmailTools()
+    context = _tool_context(tmp_path, fake)
+
+    result = delete_gmail_draft(
+        DeleteGmailDraftArgs(draft_index=1), context
+    )
+
+    assert result.ok is True
+    assert fake.deleted_draft_id == "draft-2"
 
 
 def test_gmail_tool_surfaces_configuration_error(tmp_path) -> None:

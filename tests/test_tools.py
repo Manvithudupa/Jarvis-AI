@@ -164,9 +164,15 @@ def test_default_registry_contains_all_tool_intents() -> None:
     draft = default_registry.get(Intent.CREATE_GMAIL_DRAFT)
     assert draft is not None
     assert draft.requires_confirmation is True
+    drafts = default_registry.get(Intent.LIST_GMAIL_DRAFTS)
+    assert drafts is not None
+    assert drafts.requires_confirmation is False
     send = default_registry.get(Intent.SEND_GMAIL_DRAFT)
     assert send is not None
     assert send.requires_confirmation is True
+    delete = default_registry.get(Intent.DELETE_GMAIL_DRAFT)
+    assert delete is not None
+    assert delete.requires_confirmation is True
 
 
 # --- Browser -----------------------------------------------------------

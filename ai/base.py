@@ -73,14 +73,23 @@ TOOL_INSTRUCTIONS: Final[dict[Intent, str]] = {
         'read_email: e.g. {"index": 1, "unread_only": true} '
         "(index 1 is the newest)"
     ),
+    Intent.LIST_GMAIL_DRAFTS: (
+        'list_gmail_drafts: list existing Gmail drafts, e.g. {"limit": 10}'
+    ),
     Intent.CREATE_GMAIL_DRAFT: (
         "create_gmail_draft: create a draft but do not send it, e.g. "
         '{"to": "alex@example.com", "subject": "Meeting", '
         '"body": "I will join at 4 PM."}'
     ),
     Intent.SEND_GMAIL_DRAFT: (
-        "send_gmail_draft: send the most recent draft JARVIS created in "
-        'this session, only when the user explicitly asks, e.g. {}'
+        "send_gmail_draft: send a Gmail draft only when the user explicitly "
+        'asks; use {"draft_index": 2} for a numbered draft, or {} for the '
+        "newest or session draft"
+    ),
+    Intent.DELETE_GMAIL_DRAFT: (
+        "delete_gmail_draft: permanently delete a Gmail draft only when the "
+        'user explicitly asks; use {"draft_index": 2} for a numbered draft, '
+        "or {} for the newest or session draft"
     ),
     Intent.TAKE_SCREENSHOT: "take_screenshot: e.g. {}",
     Intent.SET_VOLUME: 'set_volume: e.g. {"level": 40} (0-100)',

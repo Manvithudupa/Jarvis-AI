@@ -505,9 +505,9 @@ class MainWindow(QMainWindow):
             )
             if dialog.exec() == QDialog.DialogCode.Accepted:
                 values = dialog.values()
-                self._draft_values = values
+                self._draft_values = values or None
                 self.confirmation_resolved.emit(
-                    pending.confirmation_id, True, values
+                    pending.confirmation_id, True, values or None
                 )
             else:
                 self._draft_values = None

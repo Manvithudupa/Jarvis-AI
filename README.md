@@ -13,7 +13,8 @@ never supplies shell commands, executable paths, or code.
 - Local, opt-in **“Hey Jarvis”** wake word with hands-free commands
 - Optional Gemini cloud reasoning through Google AI Studio
 - Safe application launching and website/search/YouTube opening
-- Gmail unread/recent reading, draft creation, and confirmed draft sending
+- Gmail unread/recent reading, draft listing/creation, and confirmed draft
+  sending/deletion
 - Free RSS news via Google News or another RSS feed
 - Keyless weather via Open-Meteo
 - Screenshots, master volume, mute, timers, and battery/system telemetry
@@ -185,19 +186,20 @@ commands can still fall back to the local router.
 
 ### 5. Gmail OAuth (optional)
 
-Gmail can read messages, create a draft, and send only the most recent draft
-JARVIS created in the current session. The app requests exactly these scopes:
+Gmail can read messages, list existing drafts, create drafts, and send or
+permanently delete a draft after confirmation. The app requests exactly these
+scopes:
 
 ```text
 https://www.googleapis.com/auth/gmail.readonly
 https://www.googleapis.com/auth/gmail.compose
 ```
 
-Google's `gmail.compose` scope covers both drafts and sending an existing
-draft, so the broader `gmail.send` scope is not requested. Sending always
-requires the in-app confirmation dialog. JARVIS cannot compose and send a new
-message in one step, and it cannot send a draft it did not create in the
-current session.
+Google's `gmail.compose` scope covers listing, reading, creating, sending,
+and deleting drafts, so the broader `gmail.send` scope is not requested.
+Sending and deletion always require the in-app confirmation dialog and show
+the actual recipient, subject, and body preview. JARVIS cannot compose and
+send a new message in one step.
 
 1. Open the [Google Cloud Console](https://console.cloud.google.com/).
 2. Create or select a project.
@@ -263,7 +265,11 @@ seconds.
 | `Read my unread emails` | List a few unread Gmail messages |
 | `Read my latest email` | Read a short excerpt of the newest email |
 | `Create a draft email to alex@example.com saying I will join at 4 PM` | Show a confirmation dialog, then create a draft |
-| `Send the draft` | Send the latest draft JARVIS created this session after confirmation |
+| `List my Gmail drafts` | Show up to ten drafts with their recipient and subject |
+| `Send draft 2` | Preview that existing draft, then send it after confirmation |
+| `Send the draft` | Send the latest draft JARVIS created this session, or the newest existing draft |
+| `Delete draft 2` | Preview that existing draft, then permanently delete it after confirmation |
+| `Delete the draft` | Permanently delete the latest session draft, or the newest existing draft |
 | `What is the weather in Bengaluru?` | Keyless Open-Meteo current weather |
 | `Get the latest news` | Fetch and cache RSS headlines |
 | `Set a timer for ten minutes` | In-memory timer, 10 seconds to 24 hours |
@@ -275,8 +281,8 @@ seconds.
 
 Gmail draft creation requires the cloud AI to be configured, because the
 deterministic local parser does not compose message bodies. Gmail reads,
-sending a draft JARVIS already created, and every other feature in the table
-work without cloud AI.
+draft listing, sending and deleting existing drafts by number, and every
+other feature in the table work without cloud AI.
 
 Supported application aliases include Chrome, Edge, Firefox, Brave, VS Code,
 Notepad, Calculator, File Explorer, Command Prompt, PowerShell, Discord, and
@@ -291,8 +297,9 @@ If a program is missing, add a fixed alias in `tools/applications.py`.
 
 - Leave `GEMINI_API_KEY` and/or `AI_MODEL` empty to run without cloud AI.
 - The deterministic router still handles screenshots, system status, news,
-  weather, timers, volume, Gmail reads, Gmail draft sending, website/app
-  launches, searches, and YouTube for the supported phrasings.
+  weather, timers, volume, Gmail reads, Gmail draft listing, sending, and
+  deletion, website/app launches, searches, and YouTube for the supported
+  phrasings.
 - Free-form chat and some conversational phrasing need the cloud AI.
 - Timers are in-memory and are not persisted across restarts.
 - News is cached for ten minutes. Weather is fetched only when requested.
@@ -304,12 +311,19 @@ If a program is missing, add a fixed alias in `tools/applications.py`.
   commands, executable paths, or arbitrary browser commands. Only registered
   intents run, and every argument set is re-validated immediately before the
   tool runs.
-- **No arbitrary email sending.** JARVIS can send only the latest draft it
-  created in the current session, and only after a confirmation dialog. The
-  Gmail scopes are read-only + compose; no separate send scope is requested.
+- **No arbitrary email sending.** JARVIS can send only a Gmail draft selected
+  from the user's drafts, and only after a confirmation dialog showing its
+  actual recipient, subject, and body. The Gmail scopes are read-only +
+  compose; no separate send scope is requested.
+- **No arbitrary draft deletion.** JARVIS can delete only a Gmail draft shown
+  in the confirmation preview, and only after explicit approval. Deleting a
+  draft is permanent and is not moved to Trash.
 - **Server-side confirmation.** Draft creation shows To, Subject, and Body with
-  **Create Draft** and **Cancel**. Sending shows the tracked recipient and
-  subject with **Send Email** and **Cancel**, and cannot be undone. The AI's
+  **Create Draft** and **Cancel**. Sending shows the resolved recipient,
+  subject, and body with **Send Email** and **Cancel**, and cannot be undone.
+  Deletion shows the same fields with **Delete Draft** and **Cancel** and
+  permanently removes the Gmail draft. The confirmation freezes the exact
+  draft id, so the selected draft cannot change after review. The AI's
   `requires_confirmation` value is advisory; the application policy is
   authoritative.
 - **No private email in cloud history.** Email bodies and news contents are
@@ -392,9 +406,11 @@ gitignored and redacted. Screenshots use `screenshots/`; local speech models use
 
 - Windows is the target platform for application launching, volume, and
   screenshot behavior.
-- Gmail can send only the latest draft JARVIS created since the app started.
-  Attachments, labels, deletion, and account switching are not implemented.
-  Restarting JARVIS forgets the tracked draft; recreate it before sending.
+- Gmail can list, send, and delete existing drafts, and create new ones.
+  Draft results are limited to the ten most recent drafts. Attachments in an
+  existing draft are sent as-is but are not shown in the confirmation preview.
+  Deleting a draft is permanent. Labels and account switching are not
+  implemented.
 - Wake word is limited to the local “Hey Jarvis” model and is off by default.
   It is unavailable while a command is processing or a reply is playing.
 - Timers and conversation history are in-memory and reset when the app closes.

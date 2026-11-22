@@ -1,8 +1,9 @@
 """Gmail integration with desktop OAuth and read-only + compose scopes.
 
-The only send operation is sending the most recent draft JARVIS created
-in this session. The broader gmail.send scope is not requested. Tokens,
-bodies, and API keys are never logged.
+Drafts can be listed, created, sent, and deleted. Sending and deletion
+always require a confirmation showing the exact recipient, subject, and
+body. The broader gmail.send scope is not requested. Tokens, bodies, and
+API keys are never logged.
 """
 
 from __future__ import annotations
@@ -22,7 +23,9 @@ from typing import Any
 
 from app.models import (
     CreateGmailDraftArgs,
+    DeleteGmailDraftArgs,
     Intent,
+    ListGmailDraftsArgs,
     ListUnreadEmailsArgs,
     ReadEmailArgs,
     SendGmailDraftArgs,
@@ -193,6 +196,52 @@ def _summary_from_metadata(
     )
 
 
+def _draft_from_response(
+    draft: dict[str, Any], fallback_id: str
+) -> GmailDraft:
+    """Parse a Gmail draft resource without exposing its body in history."""
+    draft_id = str(draft.get("id") or fallback_id)
+    message = draft.get("message") or {}
+    if not isinstance(message, dict):
+        message = {}
+
+    raw = message.get("raw")
+    if raw:
+        try:
+            parsed = BytesParser(policy=policy.default).parsebytes(
+                _decode_raw_message(str(raw))
+            )
+        except Exception:
+            parsed = None
+        if parsed is not None:
+            to = _flatten(str(parsed.get("To") or ""), 500)
+            subject = _flatten(str(parsed.get("Subject") or ""), 200)
+            body = _extract_body(parsed)
+            if not body:
+                body = _flatten(str(message.get("snippet") or ""), 1_000)
+            return GmailDraft(
+                draft_id=draft_id,
+                to=to,
+                subject=subject,
+                body=body,
+            )
+
+    payload = message.get("payload") or {}
+    headers = {
+        str(header.get("name", "")).casefold(): str(
+            header.get("value", "")
+        )
+        for header in payload.get("headers") or []
+        if isinstance(header, dict)
+    }
+    return GmailDraft(
+        draft_id=draft_id,
+        to=_flatten(headers.get("to", ""), 500),
+        subject=_flatten(headers.get("subject", ""), 200),
+        body=_flatten(str(message.get("snippet") or ""), 1_000),
+    )
+
+
 class GmailService:
     """Lazily authenticated Gmail client with an injectable API for tests."""
 
@@ -303,6 +352,75 @@ class GmailService:
                     "Gmail could not be opened with those credentials."
                 ) from None
             return self._api
+
+    def _get_draft(self, api, draft_id: str) -> GmailDraft:
+        try:
+            draft = (
+                api.users()
+                .drafts()
+                .get(userId="me", id=draft_id, format="raw")
+                .execute()
+            ) or {}
+        except Exception:
+            raise GmailUnavailable(
+                "I couldn't read that Gmail draft."
+            ) from None
+        return _draft_from_response(draft, draft_id)
+
+    def list_drafts(
+        self, *, limit: int = 5
+    ) -> tuple[GmailDraft, ...]:
+        limit = max(1, min(int(limit), MAX_LISTED))
+        api = self._get_api()
+        try:
+            response = (
+                api.users()
+                .drafts()
+                .list(userId="me", maxResults=limit)
+                .execute()
+            ) or {}
+        except Exception:
+            raise GmailUnavailable(
+                "I couldn't reach Gmail right now."
+            ) from None
+
+        drafts: list[GmailDraft] = []
+        for item in response.get("drafts") or []:
+            if not isinstance(item, dict) or not item.get("id"):
+                continue
+            drafts.append(self._get_draft(api, str(item["id"])))
+        return tuple(drafts)
+
+    def get_draft(self, draft_id: str) -> GmailDraft:
+        return self._get_draft(self._get_api(), draft_id)
+
+    def resolve_draft(
+        self,
+        *,
+        draft_id: str | None = None,
+        draft_index: int | None = None,
+    ) -> GmailDraft:
+        if draft_id:
+            return self.get_draft(draft_id)
+        if draft_index is not None:
+            drafts = self.list_drafts(
+                limit=min(max(int(draft_index), 5), MAX_LISTED)
+            )
+            if not drafts:
+                raise GmailDraftMissing("You don't have any Gmail drafts.")
+            if draft_index > len(drafts):
+                count = len(drafts)
+                raise GmailDraftMissing(
+                    f"I only found {count} Gmail draft"
+                    f"{'s' if count != 1 else ''}."
+                )
+            return drafts[draft_index - 1]
+        if self._last_draft is not None:
+            return self._last_draft
+        drafts = self.list_drafts(limit=1)
+        if not drafts:
+            raise GmailDraftMissing("You don't have any Gmail drafts.")
+        return drafts[0]
 
     def list_summaries(
         self, *, limit: int = 5, unread_only: bool = True
@@ -461,18 +579,14 @@ class GmailService:
         )
         return draft_id
 
-    def send_last_draft(self) -> GmailDraft:
-        draft = self._last_draft
-        if draft is None:
-            raise GmailDraftMissing(
-                "I don't have a draft from this session. Create a draft first."
-            )
+    def send_draft(self, draft_id: str) -> GmailDraft:
+        draft = self.get_draft(draft_id)
         api = self._get_api()
         try:
             (
                 api.users()
                 .drafts()
-                .send(userId="me", body={"id": draft.draft_id})
+                .send(userId="me", body={"id": draft_id})
                 .execute()
             )
         except Exception:
@@ -480,7 +594,41 @@ class GmailService:
                 "I couldn't send that draft. It may have been deleted, or "
                 "Gmail is unavailable."
             ) from None
-        self._last_draft = None
+        if (
+            self._last_draft is not None
+            and self._last_draft.draft_id == draft_id
+        ):
+            self._last_draft = None
+        return draft
+
+    def send_last_draft(self) -> GmailDraft:
+        draft = self._last_draft
+        if draft is None:
+            raise GmailDraftMissing(
+                "I don't have a draft from this session. Create a draft first."
+            )
+        return self.send_draft(draft.draft_id)
+
+    def delete_draft(self, draft_id: str) -> GmailDraft:
+        draft = self.get_draft(draft_id)
+        api = self._get_api()
+        try:
+            (
+                api.users()
+                .drafts()
+                .delete(userId="me", id=draft_id)
+                .execute()
+            )
+        except Exception:
+            raise GmailUnavailable(
+                "I couldn't delete that draft. It may already have been "
+                "deleted, or Gmail is unavailable."
+            ) from None
+        if (
+            self._last_draft is not None
+            and self._last_draft.draft_id == draft_id
+        ):
+            self._last_draft = None
         return draft
 
 
@@ -577,6 +725,51 @@ def read_email(args: ReadEmailArgs, context: ToolContext) -> ToolResult:
 
 
 @tool(
+    Intent.LIST_GMAIL_DRAFTS,
+    ListGmailDraftsArgs,
+    description="List existing Gmail drafts without sending them.",
+)
+def list_gmail_drafts(
+    args: ListGmailDraftsArgs, context: ToolContext
+) -> ToolResult:
+    service = get_gmail_service(context)
+    try:
+        drafts = service.list_drafts(limit=args.limit)
+    except GmailError as error:
+        return ToolResult.failure(str(error), error.code)
+
+    if not drafts:
+        return ToolResult.success(
+            "You don't have any Gmail drafts.",
+            history_text="Checked Gmail drafts.",
+            count=0,
+        )
+
+    lines = [
+        f"{index}. {draft.subject or '(no subject)'} - "
+        f"{draft.to or '(no recipient)'}"
+        for index, draft in enumerate(drafts, start=1)
+    ]
+    message = (
+        f"You have {len(drafts)} Gmail draft"
+        f"{'s' if len(drafts) != 1 else ''}:\n" + "\n".join(lines)
+    )
+    return ToolResult.success(
+        _truncate(message),
+        history_text="Listed Gmail drafts.",
+        count=len(drafts),
+        drafts=[
+            {
+                "number": index,
+                "to": draft.to,
+                "subject": draft.subject,
+            }
+            for index, draft in enumerate(drafts, start=1)
+        ],
+    )
+
+
+@tool(
     Intent.CREATE_GMAIL_DRAFT,
     CreateGmailDraftArgs,
     requires_confirmation=True,
@@ -604,20 +797,60 @@ def create_gmail_draft(
     Intent.SEND_GMAIL_DRAFT,
     SendGmailDraftArgs,
     requires_confirmation=True,
-    description="Send the latest draft JARVIS created in this session.",
+    description="Send an existing Gmail draft after confirmation.",
 )
 def send_gmail_draft(
     args: SendGmailDraftArgs, context: ToolContext
 ) -> ToolResult:
     service = get_gmail_service(context)
     try:
-        draft = service.send_last_draft()
+        if args.draft_id is not None:
+            draft = service.send_draft(args.draft_id)
+        else:
+            selected = service.resolve_draft(
+                draft_index=args.draft_index
+            )
+            draft = service.send_draft(selected.draft_id)
     except GmailError as error:
         return ToolResult.failure(str(error), error.code)
 
     return ToolResult.success(
         f"Email sent to {draft.to}.",
         history_text="Sent the Gmail draft.",
+        to=draft.to,
+        subject=draft.subject,
+    )
+
+
+@tool(
+    Intent.DELETE_GMAIL_DRAFT,
+    DeleteGmailDraftArgs,
+    requires_confirmation=True,
+    description="Permanently delete an existing Gmail draft after confirmation.",
+)
+def delete_gmail_draft(
+    args: DeleteGmailDraftArgs, context: ToolContext
+) -> ToolResult:
+    service = get_gmail_service(context)
+    try:
+        if args.draft_id is not None:
+            draft = service.delete_draft(args.draft_id)
+        else:
+            selected = service.resolve_draft(
+                draft_index=args.draft_index
+            )
+            draft = service.delete_draft(selected.draft_id)
+    except GmailError as error:
+        return ToolResult.failure(str(error), error.code)
+
+    message = (
+        f"Deleted the Gmail draft to {draft.to}."
+        if draft.to
+        else "Deleted the Gmail draft."
+    )
+    return ToolResult.success(
+        message,
+        history_text="Deleted the Gmail draft.",
         to=draft.to,
         subject=draft.subject,
     )

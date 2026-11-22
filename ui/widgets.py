@@ -193,7 +193,14 @@ class ConfirmationDialog(QDialog):
         initial = initial_values or {}
         is_draft = pending.call.intent is Intent.CREATE_GMAIL_DRAFT
         is_send = pending.call.intent is Intent.SEND_GMAIL_DRAFT
-        self.setWindowTitle("Send email" if is_send else "Confirm action")
+        is_delete = pending.call.intent is Intent.DELETE_GMAIL_DRAFT
+        if is_send:
+            window_title = "Send email"
+        elif is_delete:
+            window_title = "Delete draft"
+        else:
+            window_title = "Confirm action"
+        self.setWindowTitle(window_title)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 22, 24, 22)
@@ -207,6 +214,11 @@ class ConfirmationDialog(QDialog):
             subtitle_text = (
                 "Review the recipient and subject. Sending is permanent "
                 "and cannot be undone."
+            )
+        elif is_delete:
+            subtitle_text = (
+                "Review the draft before it is permanently deleted. "
+                "This cannot be undone."
             )
         elif is_draft:
             subtitle_text = (
@@ -276,6 +288,8 @@ class ConfirmationDialog(QDialog):
             confirm_text = "CREATE DRAFT"
         elif is_send:
             confirm_text = "SEND EMAIL"
+        elif is_delete:
+            confirm_text = "DELETE DRAFT"
         else:
             confirm_text = "CONFIRM"
         self._confirm = QPushButton(confirm_text)

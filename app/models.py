@@ -21,6 +21,7 @@ from pydantic import (
     StrictBool,
     ValidationError,
     field_validator,
+    model_validator,
 )
 
 MAX_AI_RESPONSE_CHARS: Final[int] = 8_000
@@ -46,8 +47,10 @@ class Intent(StrEnum):
     GET_WEATHER = "get_weather"
     LIST_UNREAD_EMAILS = "list_unread_emails"
     READ_EMAIL = "read_email"
+    LIST_GMAIL_DRAFTS = "list_gmail_drafts"
     CREATE_GMAIL_DRAFT = "create_gmail_draft"
     SEND_GMAIL_DRAFT = "send_gmail_draft"
+    DELETE_GMAIL_DRAFT = "delete_gmail_draft"
     TAKE_SCREENSHOT = "take_screenshot"
     SET_VOLUME = "set_volume"
     MUTE_VOLUME = "mute_volume"
@@ -184,6 +187,10 @@ class ReadEmailArgs(_ArgsModel):
     unread_only: bool = True
 
 
+class ListGmailDraftsArgs(_ArgsModel):
+    limit: int = Field(default=10, ge=1, le=10)
+
+
 class CreateGmailDraftArgs(_ArgsModel):
     """A draft preview.
 
@@ -218,12 +225,35 @@ class CreateGmailDraftArgs(_ArgsModel):
         return _clean_multiline(value)
 
 
-class SendGmailDraftArgs(_ArgsModel):
-    """No AI-supplied fields.
+class _GmailDraftSelectorArgs(_ArgsModel):
+    """Select a Gmail draft by its list position or exact id."""
 
-    The service sends only the most recent draft JARVIS created in this
-    session, so the model cannot choose an arbitrary draft or recipient.
+    draft_id: str | None = Field(default=None, max_length=200)
+    draft_index: int | None = Field(default=None, ge=1, le=10)
+
+    @field_validator("draft_id")
+    @classmethod
+    def _validate_draft_id(cls, value: str | None) -> str | None:
+        return _clean_optional_line(value)
+
+    @model_validator(mode="after")
+    def _only_one_selector(self) -> "_GmailDraftSelectorArgs":
+        if self.draft_id is not None and self.draft_index is not None:
+            raise ValueError("choose one draft selector")
+        return self
+
+
+class SendGmailDraftArgs(_GmailDraftSelectorArgs):
+    """A draft to send.
+
+    The service resolves the selector before confirmation and replaces it
+    with the exact draft id, so a different draft cannot be substituted after
+    the user approves the preview.
     """
+
+
+class DeleteGmailDraftArgs(_GmailDraftSelectorArgs):
+    """A draft to delete permanently after confirmation."""
 
 
 class TakeScreenshotArgs(_ArgsModel):
@@ -287,8 +317,10 @@ INTENT_ARG_MODELS: Final[dict[Intent, type[BaseModel]]] = {
     Intent.GET_WEATHER: GetWeatherArgs,
     Intent.LIST_UNREAD_EMAILS: ListUnreadEmailsArgs,
     Intent.READ_EMAIL: ReadEmailArgs,
+    Intent.LIST_GMAIL_DRAFTS: ListGmailDraftsArgs,
     Intent.CREATE_GMAIL_DRAFT: CreateGmailDraftArgs,
     Intent.SEND_GMAIL_DRAFT: SendGmailDraftArgs,
+    Intent.DELETE_GMAIL_DRAFT: DeleteGmailDraftArgs,
     Intent.TAKE_SCREENSHOT: TakeScreenshotArgs,
     Intent.SET_VOLUME: SetVolumeArgs,
     Intent.MUTE_VOLUME: MuteVolumeArgs,

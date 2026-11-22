@@ -26,13 +26,16 @@ from app.confirmations import (
 from app.history import ConversationHistory
 from app.models import (
     AssistantState,
+    DeleteGmailDraftArgs,
     Intent,
     IntentCall,
+    SendGmailDraftArgs,
     ToolResult,
 )
 from app.router import Router, RoutingError
 from app.state import InvalidStateTransition, StateMachine
 from config import Settings
+from tools.gmail import GmailError, get_gmail_service
 from tools.registry import ToolContext, ToolRegistry
 
 logger = logging.getLogger(__name__)
@@ -198,14 +201,14 @@ class AssistantService:
 
             if self._policy.requires_confirmation(call.intent):
                 preview = None
-                if call.intent is Intent.SEND_GMAIL_DRAFT:
-                    preview = self._send_draft_preview()
-                    if preview is None:
-                        return self._fail(
-                            "I don't have a draft from this session. "
-                            "Create a draft first.",
-                            "gmail_draft_missing",
-                        )
+                if call.intent in {
+                    Intent.SEND_GMAIL_DRAFT,
+                    Intent.DELETE_GMAIL_DRAFT,
+                }:
+                    prepared = self._prepare_draft_action(call)
+                    if isinstance(prepared, ServiceReply):
+                        return prepared
+                    call, preview = prepared
                 try:
                     pending = self._confirmations.create(
                         call, preview=preview
@@ -258,11 +261,17 @@ class AssistantService:
             self._locks.busy = True
 
         try:
-            cancelled = (
-                self._confirmations.peek(confirmation_id)
-                if not approved
-                else None
-            )
+            pending = self._confirmations.peek(confirmation_id)
+            cancelled = pending if not approved else None
+            # Send and delete confirmations are display-only. Ignore any UI
+            # payload so it cannot replace the draft id frozen in the preview.
+            if (
+                approved
+                and pending is not None
+                and pending.call.intent
+                in {Intent.SEND_GMAIL_DRAFT, Intent.DELETE_GMAIL_DRAFT}
+            ):
+                arguments = None
             try:
                 call = self._confirmations.resolve(
                     confirmation_id,
@@ -284,36 +293,93 @@ class AssistantService:
 
             if call is None:
                 self._safe_transition(AssistantState.READY)
-                message = (
-                    "Cancelled. Nothing was sent."
-                    if cancelled is not None
+                if (
+                    cancelled is not None
                     and cancelled.call.intent is Intent.SEND_GMAIL_DRAFT
-                    else "Cancelled. Nothing was created."
-                )
+                ):
+                    message = "Cancelled. Nothing was sent."
+                elif (
+                    cancelled is not None
+                    and cancelled.call.intent
+                    is Intent.DELETE_GMAIL_DRAFT
+                ):
+                    message = "Cancelled. Nothing was deleted."
+                else:
+                    message = "Cancelled. Nothing was created."
                 return ServiceReply(message, kind=ReplyKind.ASSISTANT)
             return self._run_call(call)
         finally:
             with self._lock:
                 self._locks.busy = False
 
-    def _send_draft_preview(self) -> ConfirmationPreview | None:
-        gmail = self._tool_context.services.get("gmail_service")
-        draft = getattr(gmail, "last_draft", None)
-        if draft is None:
-            return None
+    def _prepare_draft_action(
+        self, call: IntentCall
+    ) -> ServiceReply | tuple[IntentCall, ConfirmationPreview]:
+        """Resolve a draft and freeze its exact id before confirmation."""
+        if call.intent is Intent.SEND_GMAIL_DRAFT:
+            args_model = SendGmailDraftArgs
+            title = "Send Gmail draft"
+            action = None
+        elif call.intent is Intent.DELETE_GMAIL_DRAFT:
+            args_model = DeleteGmailDraftArgs
+            title = "Delete Gmail draft"
+            action = "Permanently delete this draft from Gmail."
+        else:
+            return self._fail(
+                "I couldn't read that draft request.", "invalid_arguments"
+            )
+
+        args = call.arguments
+        if not isinstance(args, (SendGmailDraftArgs, DeleteGmailDraftArgs)):
+            return self._fail(
+                "I couldn't read that draft request.", "invalid_arguments"
+            )
+        try:
+            draft = get_gmail_service(self._tool_context).resolve_draft(
+                draft_id=args.draft_id,
+                draft_index=args.draft_index,
+            )
+        except GmailError as error:
+            return self._fail(str(error), error.code)
+        except Exception as error:
+            logger.warning(
+                "Could not select a Gmail draft error=%s",
+                type(error).__name__,
+            )
+            return self._fail(
+                "I couldn't read your Gmail drafts right now.",
+                "gmail_unavailable",
+            )
+
+        draft_id = str(getattr(draft, "draft_id", "")).strip()
+        if not draft_id:
+            return self._fail(
+                "I couldn't find that Gmail draft.", "gmail_draft_missing"
+            )
+        frozen_call = IntentCall(
+            intent=call.intent,
+            arguments=args_model(draft_id=draft_id),
+            requires_confirmation=call.requires_confirmation,
+        )
         body = str(getattr(draft, "body", "")).strip()
         if len(body) > 400:
             body = body[:397].rstrip() + "..."
-        return ConfirmationPreview(
-            title="Send Gmail draft",
-            fields=(
+        fields: list[tuple[str, str]] = []
+        if action is not None:
+            fields.append(("Action", action))
+        fields.extend(
+            (
                 ("To", str(getattr(draft, "to", ""))),
                 (
                     "Subject",
                     str(getattr(draft, "subject", "")) or "(no subject)",
                 ),
                 ("Body preview", body or "(no body)"),
-            ),
+            )
+        )
+        return frozen_call, ConfirmationPreview(
+            title=title,
+            fields=tuple(fields),
         )
 
     def stop_speaking(self) -> ServiceReply:

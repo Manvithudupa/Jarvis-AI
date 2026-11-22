@@ -26,7 +26,11 @@ from app.models import (
 # Only actions that create or change something outside the app need a
 # confirmation. The AI cannot add to or remove from this set.
 CONFIRMATION_INTENTS: Final[frozenset[Intent]] = frozenset(
-    {Intent.CREATE_GMAIL_DRAFT, Intent.SEND_GMAIL_DRAFT}
+    {
+        Intent.CREATE_GMAIL_DRAFT,
+        Intent.SEND_GMAIL_DRAFT,
+        Intent.DELETE_GMAIL_DRAFT,
+    }
 )
 
 
@@ -83,9 +87,16 @@ class ConfirmationPolicy:
             return ConfirmationPreview(
                 title="Send Gmail draft",
                 fields=(
+                    ("Action", "Send the selected Gmail draft."),
+                ),
+            )
+        if call.intent is Intent.DELETE_GMAIL_DRAFT:
+            return ConfirmationPreview(
+                title="Delete Gmail draft",
+                fields=(
                     (
                         "Action",
-                        "Send the most recent draft created in this session.",
+                        "Permanently delete the selected Gmail draft.",
                     ),
                 ),
             )

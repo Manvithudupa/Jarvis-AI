@@ -18,6 +18,7 @@ from app.history import ConversationHistory
 from app.models import (
     AssistantState,
     CreateGmailDraftArgs,
+    DeleteGmailDraftArgs,
     GetSystemStatusArgs,
     Intent,
     SendGmailDraftArgs,
@@ -26,6 +27,7 @@ from app.models import (
 from app.service import AssistantService, ReplyKind
 from app.state import InvalidStateTransition, StateMachine
 from config import load_settings
+from tools.gmail import GmailDraftMissing
 from tools.registry import ToolContext, ToolRegistry, ToolSpec
 
 
@@ -133,10 +135,53 @@ def _draft_json(requires_confirmation: bool = False) -> str:
     )
 
 
-def _send_json() -> str:
-    return json.dumps(
-        {"intent": "send_gmail_draft", "arguments": {}}
+def _send_json(draft_index=None) -> str:
+    arguments = (
+        {} if draft_index is None else {"draft_index": draft_index}
     )
+    return json.dumps(
+        {"intent": "send_gmail_draft", "arguments": arguments}
+    )
+
+
+def _gmail_draft(
+    draft_id: str = "draft-1",
+    to: str = "alex@example.com",
+    subject: str = "Meeting",
+    body: str = "I will join the meeting at 4 PM.",
+):
+    return SimpleNamespace(
+        draft_id=draft_id,
+        to=to,
+        subject=subject,
+        body=body,
+    )
+
+
+class _FakeGmailSession:
+    def __init__(self, *drafts):
+        self.drafts = tuple(drafts)
+        self.last_draft = self.drafts[0] if self.drafts else None
+        self.resolve_calls = []
+
+    def resolve_draft(self, *, draft_id=None, draft_index=None):
+        self.resolve_calls.append((draft_id, draft_index))
+        if not self.drafts:
+            raise GmailDraftMissing(
+                "You don't have any Gmail drafts to send."
+            )
+        if draft_id is not None:
+            for draft in self.drafts:
+                if draft.draft_id == draft_id:
+                    return draft
+            raise GmailDraftMissing("I couldn't find that Gmail draft.")
+        if draft_index is not None:
+            if draft_index > len(self.drafts):
+                raise GmailDraftMissing(
+                    f"I only found {len(self.drafts)} Gmail drafts."
+                )
+            return self.drafts[draft_index - 1]
+        return self.last_draft
 
 
 def _send_registry():
@@ -155,6 +200,29 @@ def _send_registry():
         ToolSpec(
             intent=Intent.SEND_GMAIL_DRAFT,
             args_model=SendGmailDraftArgs,
+            handler=handler,
+            requires_confirmation=True,
+        )
+    )
+    return registry, calls
+
+
+def _delete_registry():
+    registry = ToolRegistry()
+    calls: list[DeleteGmailDraftArgs] = []
+
+    def handler(args, context):
+        calls.append(args)
+        return ToolResult.success(
+            "Deleted the Gmail draft to alex@example.com.",
+            to="alex@example.com",
+            subject="Meeting",
+        )
+
+    registry.register(
+        ToolSpec(
+            intent=Intent.DELETE_GMAIL_DRAFT,
+            args_model=DeleteGmailDraftArgs,
             handler=handler,
             requires_confirmation=True,
         )
@@ -572,20 +640,14 @@ def test_invalid_edit_keeps_confirmation_pending(settings) -> None:
 
 def test_sending_a_draft_requires_confirmation(settings) -> None:
     registry, send_calls = _send_registry()
-
-    class GmailSession:
-        last_draft = SimpleNamespace(
-            to="alex@example.com",
-            subject="Meeting",
-            body="I will join the meeting at 4 PM.",
-        )
+    session = _FakeGmailSession(_gmail_draft())
 
     service = _service(
         settings,
         registry,
         ai_client=MockAIClient([_send_json()]),
         speaker=FakeSpeaker(),
-        tool_services={"gmail_service": GmailSession()},
+        tool_services={"gmail_service": session},
     )
 
     reply = service.handle_text("send the drafted email")
@@ -595,6 +657,7 @@ def test_sending_a_draft_requires_confirmation(settings) -> None:
     fields = dict(reply.pending.preview.fields)
     assert fields["To"] == "alex@example.com"
     assert fields["Subject"] == "Meeting"
+    assert reply.pending.call.arguments.draft_id == "draft-1"
     assert send_calls == []
     assert service.state is AssistantState.WAITING_FOR_CONFIRMATION
 
@@ -606,24 +669,19 @@ def test_sending_a_draft_requires_confirmation(settings) -> None:
     assert resolved.kind is ReplyKind.ASSISTANT
     assert resolved.text == "Email sent to alex@example.com."
     assert len(send_calls) == 1
+    assert send_calls[0].draft_id == "draft-1"
 
 
 def test_denying_a_send_keeps_the_draft_unsent(settings) -> None:
     registry, send_calls = _send_registry()
-
-    class GmailSession:
-        last_draft = SimpleNamespace(
-            to="alex@example.com",
-            subject="Meeting",
-            body="I will join the meeting at 4 PM.",
-        )
+    session = _FakeGmailSession(_gmail_draft())
 
     service = _service(
         settings,
         registry,
         ai_client=MockAIClient([_send_json()]),
         speaker=FakeSpeaker(),
-        tool_services={"gmail_service": GmailSession()},
+        tool_services={"gmail_service": session},
     )
     reply = service.handle_text("send the drafted email")
     assert reply.pending is not None
@@ -637,18 +695,16 @@ def test_denying_a_send_keeps_the_draft_unsent(settings) -> None:
     assert send_calls == []
 
 
-def test_sending_without_a_session_draft_is_rejected(settings) -> None:
+def test_sending_without_any_gmail_draft_is_rejected(settings) -> None:
     registry, send_calls = _send_registry()
-
-    class GmailSession:
-        last_draft = None
+    session = _FakeGmailSession()
 
     service = _service(
         settings,
         registry,
         ai_client=MockAIClient([_send_json()]),
         speaker=FakeSpeaker(),
-        tool_services={"gmail_service": GmailSession()},
+        tool_services={"gmail_service": session},
     )
 
     reply = service.handle_text("send the drafted email")
@@ -656,6 +712,103 @@ def test_sending_without_a_session_draft_is_rejected(settings) -> None:
     assert reply.kind is ReplyKind.ERROR
     assert reply.error_code == "gmail_draft_missing"
     assert send_calls == []
+
+
+def test_existing_gmail_draft_can_be_selected_by_number(settings) -> None:
+    registry, send_calls = _send_registry()
+    session = _FakeGmailSession(
+        _gmail_draft("draft-1", subject="Newest draft"),
+        _gmail_draft("draft-2", subject="Older draft"),
+    )
+
+    service = _service(
+        settings,
+        registry,
+        speaker=FakeSpeaker(),
+        tool_services={"gmail_service": session},
+    )
+
+    reply = service.handle_text("send draft 2")
+
+    assert reply.kind is ReplyKind.CONFIRMATION
+    assert reply.pending is not None
+    assert reply.pending.call.arguments.draft_id == "draft-2"
+    fields = dict(reply.pending.preview.fields)
+    assert fields["To"] == "alex@example.com"
+    assert fields["Subject"] == "Older draft"
+    assert session.resolve_calls == [(None, 2)]
+    assert send_calls == []
+
+    resolved = service.resolve_confirmation(
+        reply.pending.confirmation_id,
+        approved=True,
+        arguments={},
+    )
+
+    assert resolved.kind is ReplyKind.ASSISTANT
+    assert len(send_calls) == 1
+    assert send_calls[0].draft_id == "draft-2"
+
+
+def test_deleting_a_draft_requires_confirmation_and_freezes_id(
+    settings,
+) -> None:
+    registry, delete_calls = _delete_registry()
+    session = _FakeGmailSession(
+        _gmail_draft("draft-1", subject="Newest draft"),
+        _gmail_draft("draft-2", subject="Older draft"),
+    )
+    service = _service(
+        settings,
+        registry,
+        speaker=FakeSpeaker(),
+        tool_services={"gmail_service": session},
+    )
+
+    reply = service.handle_text("delete draft 2")
+
+    assert reply.kind is ReplyKind.CONFIRMATION
+    assert reply.pending is not None
+    assert reply.pending.preview.title == "Delete Gmail draft"
+    fields = dict(reply.pending.preview.fields)
+    assert fields["Action"] == "Permanently delete this draft from Gmail."
+    assert fields["To"] == "alex@example.com"
+    assert fields["Subject"] == "Older draft"
+    assert reply.pending.call.arguments.draft_id == "draft-2"
+    assert session.resolve_calls == [(None, 2)]
+    assert delete_calls == []
+
+    resolved = service.resolve_confirmation(
+        reply.pending.confirmation_id,
+        approved=True,
+        arguments={"draft_id": "draft-1"},
+    )
+
+    assert resolved.kind is ReplyKind.ASSISTANT
+    assert resolved.text == "Deleted the Gmail draft to alex@example.com."
+    assert len(delete_calls) == 1
+    assert delete_calls[0].draft_id == "draft-2"
+
+
+def test_denying_a_delete_keeps_the_draft(settings) -> None:
+    registry, delete_calls = _delete_registry()
+    session = _FakeGmailSession(_gmail_draft())
+    service = _service(
+        settings,
+        registry,
+        speaker=FakeSpeaker(),
+        tool_services={"gmail_service": session},
+    )
+    reply = service.handle_text("delete the draft")
+    assert reply.pending is not None
+
+    resolved = service.resolve_confirmation(
+        reply.pending.confirmation_id,
+        approved=False,
+    )
+
+    assert resolved.text == "Cancelled. Nothing was deleted."
+    assert delete_calls == []
 
 
 # --- History and state -------------------------------------------------

@@ -17,11 +17,13 @@ from ai.base import AIClient, AIError
 from app.models import (
     CancelTimerArgs,
     CreateGmailDraftArgs,
+    DeleteGmailDraftArgs,
     GetNewsArgs,
     GetSystemStatusArgs,
     GetWeatherArgs,
     Intent,
     IntentCall,
+    ListGmailDraftsArgs,
     ListTimersArgs,
     ListUnreadEmailsArgs,
     MuteVolumeArgs,
@@ -84,8 +86,113 @@ _SEND_DRAFT_PHRASES = frozenset(
         "send the mail",
         "send my draft",
         "send my email",
+        "send the latest draft",
+        "send the newest draft",
+        "send my latest draft",
+        "send my newest draft",
+        "send the existing draft",
+        "send my existing draft",
+        "send the saved draft",
+        "send my saved draft",
     }
 )
+
+_DELETE_DRAFT_PHRASES = frozenset(
+    {
+        "delete draft",
+        "delete the draft",
+        "delete this draft",
+        "delete that draft",
+        "delete my draft",
+        "delete the drafted email",
+        "delete the drafted mail",
+        "delete the draft email",
+        "delete the email draft",
+        "delete my latest draft",
+        "delete the latest draft",
+        "delete my newest draft",
+        "delete the newest draft",
+        "delete my existing draft",
+        "delete the existing draft",
+        "delete my saved draft",
+        "delete the saved draft",
+        "delete my last draft",
+        "delete the last draft",
+        "delete the draft i just made",
+        "delete the draft i just created",
+        "delete the draft i just wrote",
+        "remove draft",
+        "remove the draft",
+        "remove this draft",
+        "remove that draft",
+        "remove my draft",
+        "remove the latest draft",
+        "remove my latest draft",
+        "remove the newest draft",
+        "remove my newest draft",
+    }
+)
+
+_LIST_DRAFT_PHRASES = frozenset(
+    {
+        "list drafts",
+        "list my drafts",
+        "list gmail drafts",
+        "list my gmail drafts",
+        "show drafts",
+        "show my drafts",
+        "show me my drafts",
+        "show gmail drafts",
+        "show my gmail drafts",
+        "check my drafts",
+        "check gmail drafts",
+        "read my drafts",
+        "my drafts",
+        "gmail drafts",
+        "what drafts do i have",
+        "what's in my drafts",
+        "what is in my drafts",
+        "do i have any drafts",
+        "any drafts",
+    }
+)
+
+_DRAFT_INDEX_PATTERN = (
+    r"\d{1,2}(?:st|nd|rd|th)?|first|second|third|fourth|fifth|sixth|"
+    r"seventh|eighth|ninth|tenth"
+)
+_SEND_DRAFT_SELECTOR = re.compile(
+    r"^send(?:\s+me)?\s+(?:my\s+|the\s+)?(?:draft\s+)?"
+    r"(?:number\s+)?(?P<selector>" + _DRAFT_INDEX_PATTERN + r")"
+    r"(?:\s+draft)?$"
+)
+_DELETE_DRAFT_SELECTOR = re.compile(
+    r"^(?:delete|remove)(?:\s+me)?\s+(?:my\s+|the\s+)?"
+    r"(?:draft\s+)?(?:number\s+)?(?P<selector>"
+    + _DRAFT_INDEX_PATTERN
+    + r")(?:\s+draft)?$"
+)
+_DRAFT_ORDINALS = {
+    "first": 1,
+    "second": 2,
+    "third": 3,
+    "fourth": 4,
+    "fifth": 5,
+    "sixth": 6,
+    "seventh": 7,
+    "eighth": 8,
+    "ninth": 9,
+    "tenth": 10,
+}
+
+
+def _draft_index(raw_selector: str) -> int:
+    numeric = re.match(r"\d+", raw_selector)
+    return (
+        int(numeric.group())
+        if numeric is not None
+        else _DRAFT_ORDINALS[raw_selector]
+    )
 
 _SYSTEM_PATTERNS = (
     re.compile(r"(?:what(?:'s| is) )?(?:my )?battery(?: (?:percentage|level))?"),
@@ -292,9 +399,34 @@ class Router:
                 arguments=StopSpeakingArgs(),
             )
 
-        # Sending the tracked draft is deterministic and always confirmed.
+        # Draft listing, sending, and deletion are deterministic. Sending
+        # and deletion still go through the service's confirmation preview.
+        if core in _LIST_DRAFT_PHRASES:
+            return _call(Intent.LIST_GMAIL_DRAFTS, ListGmailDraftsArgs)
+
+        selector = _SEND_DRAFT_SELECTOR.fullmatch(core)
+        if selector:
+            return _call(
+                Intent.SEND_GMAIL_DRAFT,
+                SendGmailDraftArgs,
+                draft_index=_draft_index(selector.group("selector")),
+            )
+
+        # Sending the tracked or newest draft is always confirmed.
         if core in _SEND_DRAFT_PHRASES:
             return _call(Intent.SEND_GMAIL_DRAFT, SendGmailDraftArgs)
+
+        delete_selector = _DELETE_DRAFT_SELECTOR.fullmatch(core)
+        if delete_selector:
+            return _call(
+                Intent.DELETE_GMAIL_DRAFT,
+                DeleteGmailDraftArgs,
+                draft_index=_draft_index(delete_selector.group("selector")),
+            )
+
+        # Deleting the tracked or newest draft is always confirmed.
+        if core in _DELETE_DRAFT_PHRASES:
+            return _call(Intent.DELETE_GMAIL_DRAFT, DeleteGmailDraftArgs)
 
         if self._ai is not None:
             try:

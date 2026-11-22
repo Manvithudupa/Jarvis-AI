@@ -10,6 +10,7 @@ from app.confirmations import (
 )
 from app.models import (
     CreateGmailDraftArgs,
+    DeleteGmailDraftArgs,
     GetSystemStatusArgs,
     Intent,
     IntentCall,
@@ -50,11 +51,20 @@ def _send_call() -> IntentCall:
     )
 
 
+def _delete_call() -> IntentCall:
+    return IntentCall(
+        intent=Intent.DELETE_GMAIL_DRAFT,
+        arguments=DeleteGmailDraftArgs(),
+        requires_confirmation=False,
+    )
+
+
 def test_policy_requires_confirmation_for_sensitive_actions() -> None:
     policy = ConfirmationPolicy()
 
     assert policy.requires_confirmation(Intent.CREATE_GMAIL_DRAFT) is True
     assert policy.requires_confirmation(Intent.SEND_GMAIL_DRAFT) is True
+    assert policy.requires_confirmation(Intent.DELETE_GMAIL_DRAFT) is True
     assert policy.requires_confirmation(Intent.SEARCH_BROWSER) is False
     assert policy.requires_confirmation(Intent.TAKE_SCREENSHOT) is False
 
@@ -82,6 +92,16 @@ def test_send_preview_can_show_the_tracked_draft() -> None:
 
     assert pending.preview == preview
     assert pending.call.intent is Intent.SEND_GMAIL_DRAFT
+
+
+def test_delete_preview_describes_a_permanent_action() -> None:
+    pending = ConfirmationManager().create(_delete_call())
+
+    assert pending.preview.title == "Delete Gmail draft"
+    assert dict(pending.preview.fields)["Action"] == (
+        "Permanently delete the selected Gmail draft."
+    )
+    assert pending.call.intent is Intent.DELETE_GMAIL_DRAFT
 
 
 def test_ai_confirmation_flag_cannot_bypass_policy() -> None:
